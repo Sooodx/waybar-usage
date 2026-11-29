@@ -1,4 +1,9 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
-  <rect width="64" height="64" rx="14" fill="#c026d3"/>
-  <text x="32" y="32" dy="0.35em" text-anchor="middle" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="26" font-weight="600" fill="#ffffff">WU</text>
+  <rect width="64" height="64" rx="16" fill="#1e1e2e" stroke="#45475a" stroke-width="2"/>
+  <rect x="12" y="16" width="40" height="8" rx="4" fill="#313244"/>
+  <rect x="12" y="16" width="29" height="8" rx="4" fill="#fab387"/>
+  <rect x="12" y="28" width="40" height="8" rx="4" fill="#313244"/>
+  <rect x="12" y="28" width="19" height="8" rx="4" fill="#89dceb"/>
+  <rect x="12" y="40" width="40" height="8" rx="4" fill="#313244"/>
+  <rect x="12" y="40" width="34" height="8" rx="4" fill="#f38ba8"/>
 </svg>

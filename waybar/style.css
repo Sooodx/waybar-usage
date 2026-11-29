@@ -1,0 +1,29 @@
+/* ── AI Quota Monitor (waybar-usage, Catppuccin Mocha) ── */
+#custom-usage {
+    padding: 0 10px;
+    margin: 4px 2px;
+    border-radius: 8px;
+    color: @text;
+    transition: background-color 0.2s ease, color 0.2s ease;
+}
+
+#custom-usage:hover {
+    background: @surface0;
+}
+
+#custom-usage.warning {
+    color: @yellow;
+}
+
+#custom-usage.critical {
+    color: @red;
+}
+
+#custom-usage.exhausted {
+    background: rgba(243, 139, 168, 0.16);
+    color: @red;
+}
+
+#custom-usage.outage {
+    border-bottom: 2px solid @peach;
+}

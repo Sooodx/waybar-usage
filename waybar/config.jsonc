@@ -1,0 +1,15 @@
+// 将 `"custom/usage"` 加入你的 `~/.config/waybar/config.jsonc` 的 `modules-right`（例如放在 `clock` 或 `battery` 左侧），
+// 并将下方模块定义合并至配置文件中：
+{
+    "custom/usage": {
+        "exec": "$HOME/.local/bin/waybar-usage bar",
+        "return-type": "json",
+        "escape": false,
+        "tooltip": true,
+        "on-click": "$HOME/.local/bin/waybar-usage popup",
+        "on-click-right": "$HOME/.local/bin/waybar-usage action toggle-mode",
+        "on-click-middle": "$HOME/.local/bin/waybar-usage action refresh",
+        "on-scroll-up": "$HOME/.local/bin/waybar-usage action cycle-provider --prev",
+        "on-scroll-down": "$HOME/.local/bin/waybar-usage action cycle-provider"
+    }
+}
