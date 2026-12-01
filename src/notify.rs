@@ -69,13 +69,27 @@ impl NotifierStore {
             if card.hidden || !card.available {
                 continue;
             }
-            let scope = card.active_pool.as_deref().unwrap_or("default");
-            for (slot_key, row_opt) in [("session", &card.session), ("weekly", &card.weekly)] {
-                let Some(row) = row_opt else { continue };
-                let key = format!("{}:{}:{}", card.provider.key(), slot_key, scope);
-                let label = format!("{} · {}", card.provider.display_name(), row.title);
-                if let Some(ev) = self.update_one(&key, &label, row, &thresholds) {
-                    events.push(ev);
+            let multi_account = card.accounts.len() > 1;
+            for acc in &card.accounts {
+                if !acc.available {
+                    continue;
+                }
+                for (slot_key, row_opt) in [("session", &acc.session), ("weekly", &acc.weekly)] {
+                    let Some(row) = row_opt else { continue };
+                    let key = format!("{}:{}:{}", card.provider.key(), acc.account_id, slot_key);
+                    let label = if multi_account {
+                        format!(
+                            "{} ({}) · {}",
+                            card.provider.display_name(),
+                            acc.label,
+                            row.title
+                        )
+                    } else {
+                        format!("{} · {}", card.provider.display_name(), row.title)
+                    };
+                    if let Some(ev) = self.update_one(&key, &label, row, &thresholds) {
+                        events.push(ev);
+                    }
                 }
             }
         }

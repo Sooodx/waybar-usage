@@ -1,6 +1,6 @@
 [package]
 name = "waybar-usage"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 description = "Waybar AI coding quota & token cost monitor inspired by aqua5230/usage (Claude Code, Codex, Antigravity, Grok CLI, Muse Code)"
 license = "MIT"

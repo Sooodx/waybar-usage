@@ -1,4 +1,5 @@
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::process::{Command, Stdio};
 use std::rc::Rc;
 
@@ -10,12 +11,12 @@ use serde_json::Value;
 
 use crate::config::{AppConfig, DataPaths, notify_running_bar};
 use crate::hook::{current_binary_path, setup_hooks, unsetup_hooks};
-use crate::i18n::{activity_label, tr};
+use crate::i18n::{activity_label, tr, window_tab_label};
 use crate::icons::{brand_svg_colored, pango_provider_icon};
-use crate::loaders::agy::probe_blocking_into_cache;
+use crate::loaders::agy::probe_blocking_all_accounts;
 use crate::models::{
-    ActivityLevel, DashboardState, ProviderCardView, ProviderId, QuotaRowView, QuotaSeverity,
-    format_tokens_m, format_usd,
+    AccountQuotaView, ActivityLevel, DashboardState, ProviderCardView, ProviderId, QuotaRowView,
+    QuotaSeverity, format_tokens_m, format_usd,
 };
 use crate::quota::build_dashboard_state;
 use crate::service_status::refresh_blocking;
@@ -176,6 +177,55 @@ fn build_css(p: &ThemePalette) -> String {
         }}
         .card-brand {{ font-size: 14px; font-weight: 800; }}
         .card-meta {{ font-size: 11px; color: {muted}; }}
+        button.acct-drop-btn {{
+            min-height: 24px;
+            padding: 1px 8px;
+            border-radius: 7px;
+            border: 1px solid {border};
+            background-color: {bg};
+            background-image: none;
+            color: {text};
+            font-size: 11px;
+            font-weight: 700;
+            box-shadow: none;
+        }}
+        button.acct-drop-btn:hover {{ background-color: {surface_alt}; }}
+        button.acct-drop-btn.open {{
+            border-color: {accent};
+            color: {accent};
+        }}
+        .acct-menu-box {{
+            background-color: {bg};
+            border: 1px solid {border};
+            border-radius: 8px;
+            padding: 3px;
+        }}
+        button.acct-menu-item {{
+            min-height: 24px;
+            padding: 2px 8px;
+            border-radius: 6px;
+            border: none;
+            background-color: transparent;
+            background-image: none;
+            color: {text};
+            font-size: 11px;
+            box-shadow: none;
+        }}
+        button.acct-menu-item:hover {{ background-color: {surface}; }}
+        button.acct-menu-item.selected {{
+            background-color: {surface_alt};
+            color: {accent};
+            font-weight: 700;
+        }}
+        .acct-badge {{
+            font-size: 9px;
+            font-weight: 800;
+            color: {accent};
+            background-color: {surface};
+            border: 1px solid {border};
+            border-radius: 4px;
+            padding: 0 4px;
+        }}
         .row-title {{ font-size: 12px; font-weight: 600; color: {text}; }}
         .row-pct {{ font-size: 12px; font-weight: 800; }}
         .row-pct.warn {{ color: {yellow}; }}
@@ -185,7 +235,7 @@ fn build_css(p: &ThemePalette) -> String {
         button.seg-btn {{
             min-height: 22px;
             min-width: 28px;
-            padding: 0 6px;
+            padding: 0 7px;
             border-radius: 6px;
             background-color: {bg};
             background-image: none;
@@ -241,6 +291,10 @@ struct PopupCtx {
     refreshing: bool,
     rerender_queued: bool,
     applied_theme: String,
+    /// In-memory viewed account selection per provider (pure UI switch, never touches CLI auth)
+    selected_accounts: HashMap<ProviderId, String>,
+    /// Which provider card currently has its inline account selector menu open
+    open_account_menu: Option<ProviderId>,
     css_provider: gtk::CssProvider,
     content_box: gtk::Box,
     window: gtk::ApplicationWindow,
@@ -374,6 +428,8 @@ fn build_popup_window(app: &gtk::Application, paths: DataPaths, mock: bool) {
         refreshing: false,
         rerender_queued: false,
         applied_theme,
+        selected_accounts: HashMap::new(),
+        open_account_menu: None,
         css_provider,
         content_box: root_card,
         window: window.clone(),
@@ -627,9 +683,9 @@ fn render_popup_contents(ctx: &Rc<RefCell<PopupCtx>>) {
         container.append(&card_widget);
     }
 
-    // ── 4. Top Projects Card ──
-    let proj_card = build_projects_card(&state, &cfg, &palette, ctx);
-    container.append(&proj_card);
+    // ── 4. Top Models Card (24h / 7d / 30d) ──
+    let models_card = build_models_card(&state, &cfg, &palette, ctx);
+    container.append(&models_card);
 
     // ── 5. Collapsible Settings Drawer ──
     if settings_open {
@@ -637,8 +693,8 @@ fn render_popup_contents(ctx: &Rc<RefCell<PopupCtx>>) {
         container.append(&settings_widget);
     }
 
-    // ── 6. Footer Summary ──
-    let footer = build_footer(&state, ctx);
+    // ── 6. Footer Summary (follows selected usage_window) ──
+    let footer = build_footer(&state, &cfg, ctx);
     container.append(&footer);
 }
 
@@ -654,6 +710,18 @@ fn build_provider_card(
     if card.service_abnormal {
         vbox.add_css_class("abnormal");
     }
+
+    let (selected_id, menu_open) = {
+        let b = ctx.borrow();
+        (
+            b.selected_accounts.get(&card.provider).cloned(),
+            b.open_account_menu == Some(card.provider),
+        )
+    };
+    let viewed_acc: Option<&AccountQuotaView> = selected_id
+        .as_deref()
+        .and_then(|id| card.account_by_id(id))
+        .or_else(|| card.active_account());
 
     // Card header with GPU-scaled official SVG brand logo
     let hdr = gtk::Box::new(gtk::Orientation::Horizontal, 8);
@@ -675,23 +743,119 @@ fn build_provider_card(
     spacer.set_hexpand(true);
     hdr.append(&spacer);
 
-    let meta_str = match (&card.badge, &card.stale_text) {
-        (Some(b), Some(s)) => Some(format!("{} · {}", b, s)),
-        (Some(b), None) => Some(b.clone()),
-        (None, Some(s)) => Some(s.clone()),
-        (None, None) => None,
-    };
-    if let Some(m) = meta_str {
-        let meta_lbl = gtk::Label::new(Some(&m));
-        meta_lbl.add_css_class("card-meta");
-        hdr.append(&meta_lbl);
+    let multi_account = card.accounts.len() >= 2;
+    if multi_account {
+        if let Some(acc) = viewed_acc {
+            let dot = if acc.is_active { "●" } else { "○" };
+            let arrow = if menu_open { "▴" } else { "▾" };
+            let btn_lbl = format!("{} {} {}", dot, acc.label, arrow);
+            let drop_btn = gtk::Button::with_label(&btn_lbl);
+            drop_btn.add_css_class("acct-drop-btn");
+            if menu_open {
+                drop_btn.add_css_class("open");
+            }
+            let ctx_ref = Rc::clone(ctx);
+            let provider = card.provider;
+            drop_btn.connect_clicked(move |_| {
+                {
+                    let mut b = ctx_ref.borrow_mut();
+                    b.open_account_menu = if b.open_account_menu == Some(provider) {
+                        None
+                    } else {
+                        Some(provider)
+                    };
+                }
+                schedule_rerender(&ctx_ref);
+            });
+            hdr.append(&drop_btn);
+        }
+    } else if let Some(acc) = viewed_acc {
+        let meta_str = match (&acc.badge, &acc.stale_text) {
+            (Some(b), Some(s)) => Some(format!("{} · {}", b, s)),
+            (Some(b), None) => Some(b.clone()),
+            (None, Some(s)) => Some(s.clone()),
+            (None, None) => None,
+        };
+        if let Some(m) = meta_str {
+            let meta_lbl = gtk::Label::new(Some(&m));
+            meta_lbl.add_css_class("card-meta");
+            hdr.append(&meta_lbl);
+        }
     }
     vbox.append(&hdr);
 
+    // Inline themed account switcher menu (compact & right-aligned, avoids gtk4-layer-shell GtkPopover issues)
+    if multi_account && menu_open {
+        let menu_box = gtk::Box::new(gtk::Orientation::Vertical, 2);
+        menu_box.add_css_class("acct-menu-box");
+        menu_box.set_halign(gtk::Align::End);
+        menu_box.set_hexpand(false);
+        let current_id = viewed_acc.map(|a| a.account_id.as_str()).unwrap_or("");
+        for acc in &card.accounts {
+            let is_selected = acc.account_id == current_id;
+            let row_btn = gtk::Button::new();
+            row_btn.add_css_class("acct-menu-item");
+            if is_selected {
+                row_btn.add_css_class("selected");
+            }
+            let row_box = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+            row_box.set_valign(gtk::Align::Center);
+
+            let dot = if acc.is_active { "●" } else { "○" };
+            let left_text = format!("{} {}", dot, acc.label);
+            let left_lbl = gtk::Label::new(Some(&left_text));
+            left_lbl.set_xalign(0.0);
+            left_lbl.set_hexpand(true);
+            left_lbl.set_max_width_chars(20);
+            left_lbl.set_ellipsize(pango::EllipsizeMode::End);
+            row_box.append(&left_lbl);
+
+            if let Some(ref badge) = acc.badge
+                && !badge.trim().is_empty()
+            {
+                let badge_lbl = gtk::Label::new(Some(badge));
+                badge_lbl.add_css_class("acct-badge");
+                badge_lbl.set_valign(gtk::Align::Center);
+                row_box.append(&badge_lbl);
+            }
+
+            row_btn.set_child(Some(&row_box));
+
+            let ctx_ref = Rc::clone(ctx);
+            let provider = card.provider;
+            let target_id = acc.account_id.clone();
+            row_btn.connect_clicked(move |_| {
+                {
+                    let mut b = ctx_ref.borrow_mut();
+                    b.selected_accounts.insert(provider, target_id.clone());
+                    b.open_account_menu = None;
+                }
+                schedule_rerender(&ctx_ref);
+            });
+            menu_box.append(&row_btn);
+        }
+        vbox.append(&menu_box);
+    } else if multi_account
+        && let Some(acc) = viewed_acc
+    {
+        let meta_str = match (&acc.badge, &acc.stale_text) {
+            (Some(b), Some(s)) => Some(format!("{} · {}", b, s)),
+            (Some(b), None) => Some(b.clone()),
+            (None, Some(s)) => Some(s.clone()),
+            (None, None) => None,
+        };
+        if let Some(m) = meta_str {
+            let meta_lbl = gtk::Label::new(Some(&m));
+            meta_lbl.set_xalign(1.0);
+            meta_lbl.add_css_class("card-meta");
+            vbox.append(&meta_lbl);
+        }
+    }
+
     // Rows (2-column grid in compact mode when both session & weekly exist)
-    let rows: Vec<&QuotaRowView> = [&card.session, &card.weekly]
+    let rows: Vec<&QuotaRowView> = viewed_acc
         .into_iter()
-        .flatten()
+        .flat_map(|a| [&a.session, &a.weekly].into_iter().flatten())
         .collect();
     if compact && rows.len() == 2 {
         let grid = gtk::Grid::new();
@@ -793,13 +957,7 @@ fn build_quota_row_widget(
         .remaining_percent()
         .map(|rem| if rem < 0.5 { 0.0 } else { rem })
         .unwrap_or(0.0);
-    let bar = make_cairo_progress_bar(
-        bar_pct,
-        row.available,
-        fill_hex,
-        palette.track_rgb,
-        7,
-    );
+    let bar = make_cairo_progress_bar(bar_pct, row.available, fill_hex, palette.track_rgb, 7);
     box_v.append(&bar);
 
     let rst = gtk::Label::new(Some(&row.reset_text));
@@ -874,7 +1032,7 @@ fn parse_hex_rgb(hex: &str) -> (f64, f64, f64) {
     (0.54, 0.71, 0.98)
 }
 
-fn build_projects_card(
+fn build_models_card(
     state: &DashboardState,
     cfg: &AppConfig,
     palette: &ThemePalette,
@@ -885,22 +1043,16 @@ fn build_projects_card(
     card.add_css_class("quota-card");
 
     let hdr = gtk::Box::new(gtk::Orientation::Horizontal, 4);
-    let title = gtk::Label::new(Some(&format!("📁 {}", tr(lang, "projects_title"))));
+    let title = gtk::Label::new(Some(&format!("🧠 {}", tr(lang, "models_title"))));
     title.add_css_class("card-brand");
     title.set_xalign(0.0);
     title.set_hexpand(true);
     hdr.append(&title);
 
-    for (win_key, label_key) in [
-        ("1d", "tab_1d"),
-        ("yesterday", "tab_yesterday"),
-        ("7d", "tab_7d"),
-        ("30d", "tab_30d"),
-        ("all", "tab_all"),
-    ] {
+    for (win_key, label_key) in [("24h", "tab_24h"), ("7d", "tab_7d"), ("30d", "tab_30d")] {
         let btn = gtk::Button::with_label(tr(lang, label_key));
         btn.add_css_class("seg-btn");
-        if cfg.project_window == win_key {
+        if cfg.usage_window == win_key {
             btn.add_css_class("selected");
         }
         let ctx_ref = Rc::clone(ctx);
@@ -908,7 +1060,7 @@ fn build_projects_card(
         btn.connect_clicked(move |_| {
             {
                 let mut b = ctx_ref.borrow_mut();
-                b.cfg.project_window = key_owned.clone();
+                b.cfg.usage_window = key_owned.clone();
                 let _ = b.cfg.save(&b.paths);
                 notify_running_bar(&b.paths);
             }
@@ -918,46 +1070,53 @@ fn build_projects_card(
     }
     card.append(&hdr);
 
-    let rows = state.projects.for_key(&cfg.project_window);
-    if rows.is_empty() {
-        let empty = gtk::Label::new(Some(tr(lang, "no_projects")));
+    let win = state.windows.for_key(&cfg.usage_window);
+    if win.top_models.is_empty() {
+        let empty = gtk::Label::new(Some(tr(lang, "no_models")));
         empty.set_xalign(0.0);
         empty.add_css_class("row-reset");
         card.append(&empty);
     } else {
-        for (idx, p) in rows.iter().enumerate() {
-            let pbox = gtk::Box::new(gtk::Orientation::Vertical, 2);
+        for (idx, m) in win.top_models.iter().take(5).enumerate() {
+            let mbox = gtk::Box::new(gtk::Orientation::Vertical, 2);
             let line = gtk::Box::new(gtk::Orientation::Horizontal, 6);
 
             let rank = gtk::Label::new(Some(&format!("{}.", idx + 1)));
             rank.add_css_class("proj-rank");
             line.append(&rank);
 
-            let name = gtk::Label::new(Some(&p.name));
+            let dot = gtk::Label::new(None);
+            dot.set_markup(&format!(
+                "<span foreground=\"{}\">●</span>",
+                m.provider.brand_hex()
+            ));
+            line.append(&dot);
+
+            let name = gtk::Label::new(Some(&m.display_name));
             name.set_xalign(0.0);
             name.set_hexpand(true);
             name.set_ellipsize(pango::EllipsizeMode::End);
             name.add_css_class("proj-name");
             line.append(&name);
 
-            let tok = gtk::Label::new(Some(&format_tokens_m(p.tokens)));
+            let tok = gtk::Label::new(Some(&format_tokens_m(m.tokens.total_tokens)));
             tok.add_css_class("proj-tok");
             line.append(&tok);
 
-            let cost = gtk::Label::new(Some(&format_usd(p.cost_usd)));
+            let cost = gtk::Label::new(Some(&format_usd(m.cost_usd)));
             cost.add_css_class("proj-cost");
             line.append(&cost);
 
-            pbox.append(&line);
+            mbox.append(&line);
             let bar = make_cairo_progress_bar(
-                p.share_percent,
+                m.bar_share_percent,
                 true,
-                palette.green,
+                m.provider.brand_hex(),
                 palette.track_rgb,
                 4,
             );
-            pbox.append(&bar);
-            card.append(&pbox);
+            mbox.append(&bar);
+            card.append(&mbox);
         }
     }
     card
@@ -1161,39 +1320,41 @@ fn build_settings_drawer(
     drawer
 }
 
-fn build_footer(state: &DashboardState, ctx: &Rc<RefCell<PopupCtx>>) -> gtk::Box {
+fn build_footer(
+    state: &DashboardState,
+    cfg: &AppConfig,
+    ctx: &Rc<RefCell<PopupCtx>>,
+) -> gtk::Box {
     let lang = &state.language;
     let fbox = gtk::Box::new(gtk::Orientation::Vertical, 3);
     fbox.add_css_class("footer-box");
 
-    let top = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-    let today_lbl = gtk::Label::new(Some(&format!(
-        "{}: {} tokens",
-        tr(lang, "today_label"),
-        format_tokens_m(state.today.tokens)
-    )));
-    today_lbl.set_xalign(0.0);
-    today_lbl.set_hexpand(true);
-    today_lbl.add_css_class("footer-today");
-    top.append(&today_lbl);
+    let win = state.windows.for_key(&cfg.usage_window);
+    let win_tab = window_tab_label(lang, &cfg.usage_window);
+    let total_suffix = tr(lang, "total_processed_suffix");
 
-    let cost_lbl = gtk::Label::new(Some(&format_usd(state.today.cost_usd)));
+    let top = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    let total_lbl = gtk::Label::new(Some(&format!(
+        "{} {}: {} tokens",
+        win_tab,
+        total_suffix,
+        format_tokens_m(win.totals.total_tokens)
+    )));
+    total_lbl.set_xalign(0.0);
+    total_lbl.set_hexpand(true);
+    total_lbl.add_css_class("footer-today");
+    top.append(&total_lbl);
+
+    let cost_lbl = gtk::Label::new(Some(&format_usd(win.cost_usd)));
     cost_lbl.add_css_class("footer-cost");
     top.append(&cost_lbl);
     fbox.append(&top);
 
     let bot = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-    let breakdown = if state.today.by_provider.is_empty() {
-        format!(
-            "{}: {} · {}",
-            tr(lang, "yesterday_label"),
-            format_tokens_m(state.yesterday.tokens),
-            format_usd(state.yesterday.cost_usd)
-        )
+    let breakdown = if win.by_provider.is_empty() {
+        state.status_hint.clone()
     } else {
-        state
-            .today
-            .by_provider
+        win.by_provider
             .iter()
             .map(|(p, t, _)| format!("{} {}", p.short_name(), format_tokens_m(*t)))
             .collect::<Vec<_>>()
@@ -1209,8 +1370,8 @@ fn build_footer(state: &DashboardState, ctx: &Rc<RefCell<PopupCtx>>) -> gtk::Box
     let close_btn = gtk::Button::with_label(tr(lang, "close_btn"));
     close_btn.add_css_class("seg-btn");
     {
-        let win = ctx.borrow().window.clone();
-        close_btn.connect_clicked(move |_| win.close());
+        let win_w = ctx.borrow().window.clone();
+        close_btn.connect_clicked(move |_| win_w.close());
     }
     bot.append(&close_btn);
     fbox.append(&bot);
@@ -1219,19 +1380,19 @@ fn build_footer(state: &DashboardState, ctx: &Rc<RefCell<PopupCtx>>) -> gtk::Box
 }
 
 fn trigger_async_refresh(ctx: &Rc<RefCell<PopupCtx>>) {
-    let paths = {
+    let (paths, cfg) = {
         let mut b = ctx.borrow_mut();
         if b.refreshing {
             return;
         }
         b.refreshing = true;
-        b.paths.clone()
+        (b.paths.clone(), b.cfg.clone())
     };
     schedule_rerender(ctx);
 
     let (tx, rx) = std::sync::mpsc::channel::<()>();
     std::thread::spawn(move || {
-        let _ = probe_blocking_into_cache(&paths);
+        probe_blocking_all_accounts(&paths, &cfg);
         refresh_blocking(&paths);
         notify_running_bar(&paths);
         let _ = tx.send(());

@@ -6,7 +6,7 @@ use std::time::{Duration, SystemTime};
 use serde::{Deserialize, Serialize};
 
 use crate::config::{DataPaths, atomic_write};
-use crate::models::UsageEntry;
+use crate::models::{ProviderId, UsageEntry};
 
 const LITELLM_PRICING_URL: &str =
     "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json";
@@ -131,7 +131,7 @@ fn spawn_background_pricing_refresh(cache_file: std::path::PathBuf) {
     }
     std::thread::spawn(move || {
         let resp = ureq::get(LITELLM_PRICING_URL)
-            .set("User-Agent", "waybar-usage/0.1")
+            .set("User-Agent", "waybar-usage/0.2")
             .timeout(Duration::from_secs(10))
             .call();
         let Ok(resp) = resp else { return };
@@ -195,7 +195,6 @@ pub fn normalize_model_name(raw: &str) -> String {
     if let Some((before_paren, _)) = s.split_once('(') {
         s = before_paren.trim().to_string();
     }
-    s = s.replace(' ', "-");
     for prefix in [
         "openai/",
         "anthropic/",
@@ -206,12 +205,14 @@ pub fn normalize_model_name(raw: &str) -> String {
         "google/",
         "xai/",
         "meta/",
+        "gemini/",
     ] {
         if let Some(stripped) = s.strip_prefix(prefix) {
             s = stripped.to_string();
             break;
         }
     }
+    s = s.replace(' ', "-");
     // Strip bedrock "-v1:0" suffix
     if let Some((base, ver)) = s.rsplit_once("-v")
         && ver.contains(':')
@@ -221,6 +222,177 @@ pub fn normalize_model_name(raw: &str) -> String {
     }
     // Strip trailing YYYYMMDD or YYYY-MM-DD date suffix
     strip_date_suffix(&s)
+}
+
+/// Canonicalizes a raw model identifier into `(canonical_key, display_name, provider)` for
+/// leaderboard aggregation. Strips provider prefixes, date/Bedrock suffixes, and effort/tier
+/// suffixes (`-low`, `-medium`, `-high`, `-xhigh`, `-tiered`, ` (High)`, etc.).
+pub fn canonicalize_model(raw_model: &str, fallback_provider: ProviderId) -> (String, String, ProviderId) {
+    let key = canonical_model_key(raw_model);
+    let provider = infer_model_provider(&key, fallback_provider);
+    let display = display_model_name(&key);
+    (key, display, provider)
+}
+
+pub fn canonical_model_key(raw_model: &str) -> String {
+    let mut s = normalize_model_name(raw_model);
+    // Strip effort/tier suffixes repeatedly (e.g. "-tiered-high", "-medium", "-xhigh")
+    loop {
+        let mut stripped_any = false;
+        for suffix in [
+            "-xhigh",
+            "-high",
+            "-medium",
+            "-low",
+            "-minimal",
+            "-tiered",
+            "-thinking",
+            "-reasoning",
+            "-latest",
+        ] {
+            if let Some(base) = s.strip_suffix(suffix)
+                && !base.is_empty()
+            {
+                s = base.to_string();
+                stripped_any = true;
+                break;
+            }
+        }
+        let next = strip_date_suffix(&s);
+        if next != s {
+            s = next;
+            stripped_any = true;
+        }
+        if !stripped_any {
+            break;
+        }
+    }
+    // Collapse repeated dashes
+    while s.contains("--") {
+        s = s.replace("--", "-");
+    }
+    s = s.trim_matches('-').to_string();
+
+    // Unify Claude dotted versions (e.g. "claude-opus-4.6" -> "claude-opus-4-6")
+    if s.starts_with("claude-") {
+        s = s.replace('.', "-");
+    }
+
+    if s.is_empty() {
+        "unknown".to_string()
+    } else {
+        s
+    }
+}
+
+fn infer_model_provider(canonical_key: &str, fallback: ProviderId) -> ProviderId {
+    if canonical_key.starts_with("claude") {
+        ProviderId::Claude
+    } else if canonical_key.starts_with("gpt-")
+        || canonical_key.starts_with("codex")
+        || canonical_key == "o1"
+        || canonical_key.starts_with("o1-")
+        || canonical_key == "o3"
+        || canonical_key.starts_with("o3-")
+        || canonical_key == "o4"
+        || canonical_key.starts_with("o4-")
+    {
+        ProviderId::Codex
+    } else if canonical_key.starts_with("gemini") {
+        ProviderId::Agy
+    } else if canonical_key.starts_with("grok") {
+        ProviderId::Grok
+    } else if canonical_key.starts_with("muse") {
+        ProviderId::Muse
+    } else {
+        fallback
+    }
+}
+
+pub fn display_model_name(canonical_key: &str) -> String {
+    if canonical_key.is_empty() || canonical_key == "unknown" {
+        return "Unknown".to_string();
+    }
+
+    let parts: Vec<&str> = canonical_key.split('-').filter(|p| !p.is_empty()).collect();
+    if parts.is_empty() {
+        return "Unknown".to_string();
+    }
+
+    // Claude family: "claude-opus-4-6" -> "Claude Opus 4.6", "claude-3-5-sonnet" -> "Claude 3.5 Sonnet"
+    if parts[0] == "claude" {
+        let mut out = vec!["Claude".to_string()];
+        let mut i = 1;
+        while i < parts.len() {
+            if is_all_digits(parts[i])
+                && i + 1 < parts.len()
+                && is_all_digits(parts[i + 1])
+                && parts[i + 1].len() <= 2
+            {
+                out.push(format!("{}.{}", parts[i], parts[i + 1]));
+                i += 2;
+            } else {
+                out.push(capitalize_token(parts[i]));
+                i += 1;
+            }
+        }
+        return out.join(" ");
+    }
+
+    // GPT family: "gpt-5.3-codex" -> "GPT-5.3 Codex", "gpt-4o-mini" -> "GPT-4o Mini"
+    if parts[0] == "gpt" && parts.len() >= 2 {
+        let mut out = vec![format!("GPT-{}", parts[1])];
+        for &p in &parts[2..] {
+            out.push(capitalize_token(p));
+        }
+        return out.join(" ");
+    }
+
+    // O-series models: "o3", "o4-mini"
+    if matches!(parts[0], "o1" | "o3" | "o4") {
+        return canonical_key.to_string();
+    }
+
+    // Gemini / Grok / Muse / generic models
+    parts
+        .iter()
+        .map(|p| capitalize_token(p))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn is_all_digits(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn capitalize_token(tok: &str) -> String {
+    match tok {
+        "gpt" => "GPT".to_string(),
+        "ai" => "AI".to_string(),
+        "pro" => "Pro".to_string(),
+        "mini" => "Mini".to_string(),
+        "max" => "Max".to_string(),
+        "codex" => "Codex".to_string(),
+        "flash" => "Flash".to_string(),
+        "opus" => "Opus".to_string(),
+        "sonnet" => "Sonnet".to_string(),
+        "haiku" => "Haiku".to_string(),
+        "gemini" => "Gemini".to_string(),
+        "grok" => "Grok".to_string(),
+        "muse" => "Muse".to_string(),
+        _ => {
+            let mut chars = tok.chars();
+            match chars.next() {
+                Some(first) if first.is_ascii_alphabetic() => {
+                    let mut s = String::with_capacity(tok.len());
+                    s.push(first.to_ascii_uppercase());
+                    s.push_str(chars.as_str());
+                    s
+                }
+                _ => tok.to_string(),
+            }
+        }
+    }
 }
 
 fn strip_date_suffix(s: &str) -> String {
@@ -252,6 +424,10 @@ fn resolve_model_price(model: &str, table: &PricingMap) -> Option<ModelPrice> {
     }
     let norm = normalize_model_name(model);
     if let Some(p) = table.get(&norm) {
+        return Some(*p);
+    }
+    let canon = canonical_model_key(model);
+    if let Some(p) = table.get(&canon) {
         return Some(*p);
     }
     // Convert dots in version numbers (e.g. claude-sonnet-4.6 -> claude-sonnet-4-6)
@@ -361,6 +537,8 @@ pub fn builtin_fallback_pricing() -> PricingMap {
         ("gemini-3.8-flash", mp(0.3, 2.0, 0.3, 0.03)),
         ("gemini-4-argon", mp(2.5, 15.0, 2.5, 0.25)),
         ("gemini-4-carbon", mp(2.5, 15.0, 2.5, 0.25)),
+        ("gemini-4-neon", mp(2.5, 15.0, 2.5, 0.25)),
+        ("gemini-4-hydrogen", mp(0.5, 3.0, 0.5, 0.05)),
         ("gemini-4-pro", mp(2.5, 15.0, 2.5, 0.25)),
         ("gemini-4-flash", mp(0.3, 2.0, 0.3, 0.03)),
         // Grok models

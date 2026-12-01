@@ -8,7 +8,7 @@ use notify::{RecursiveMode, Watcher};
 use serde::Serialize;
 
 use crate::config::{AppConfig, DataPaths, atomic_write};
-use crate::i18n::{activity_label, tr};
+use crate::i18n::{activity_label, tr, window_tab_label};
 use crate::icons::{ensure_icon_font_installed, is_icon_font_installed, pango_provider_icon};
 use crate::models::{
     DashboardState, ProviderCardView, ProviderId, QuotaSeverity, format_tokens_m, format_usd,
@@ -32,7 +32,11 @@ pub struct WaybarOutput {
     pub alt: String,
 }
 
-pub fn render_waybar_output(state: &DashboardState, cfg: &AppConfig, use_pango: bool) -> WaybarOutput {
+pub fn render_waybar_output(
+    state: &DashboardState,
+    cfg: &AppConfig,
+    use_pango: bool,
+) -> WaybarOutput {
     render_waybar_output_with_icons(state, cfg, use_pango, use_pango)
 }
 
@@ -58,7 +62,7 @@ pub fn render_waybar_output_with_icons(
             .into_iter()
             .collect()
     } else if visible_cards.len() > cfg.bar_max_items {
-        // Pick highest-usage providers while preserving configured card order (like aqua5230/usage)
+        // Pick highest-usage providers (using active account only) while preserving configured order
         let mut indexed: Vec<(usize, f64)> = visible_cards
             .iter()
             .enumerate()
@@ -90,6 +94,7 @@ pub fn render_waybar_output_with_icons(
     let mut parts: Vec<String> = Vec::new();
 
     for card in &selected_cards {
+        // Waybar top bar strictly displays the active account only
         let countdown = card.exhausted_countdown(now_ts);
         let row = card.primary_row();
         let used_pct = row.and_then(|r| r.display_percent);
@@ -134,14 +139,17 @@ pub fn render_waybar_output_with_icons(
 
     if parts.is_empty() {
         parts.push(if use_pango {
-            format!("{} --", pango_provider_icon(ProviderId::Claude, use_brand_font))
+            format!(
+                "{} --",
+                pango_provider_icon(ProviderId::Claude, use_brand_font)
+            )
         } else {
             "󰚩 --".to_string()
         });
     }
 
-    if cfg.bar_show_cost && state.today.cost_usd > 0.0 {
-        let cost_txt = format_usd(state.today.cost_usd);
+    if cfg.bar_show_cost && state.windows.hours_24.cost_usd > 0.0 {
+        let cost_txt = format_usd(state.windows.hours_24.cost_usd);
         if use_pango {
             parts.push(format!(
                 "<span foreground=\"#a6e3a1\">{}</span>",
@@ -189,24 +197,23 @@ fn render_pango_tooltip(
     let lang = &state.language;
     let mut lines: Vec<String> = Vec::new();
 
-    // Header
+    // Header: 24h rolling total tokens, cost, and activity level
     let rate_lbl = activity_label(lang, state.activity_level);
     let hdr_title = tr(lang, "tooltip_title");
+    let h24_tok = format_tokens_m(state.windows.hours_24.totals.total_tokens);
+    let h24_usd = format_usd(state.windows.hours_24.cost_usd);
     if use_pango {
         lines.push(format!(
-            "<b><span foreground=\"#89b4fa\">📊 {}</span></b>  <span foreground=\"#585b70\">│</span>  <span foreground=\"#a6e3a1\" weight=\"bold\">{}</span> <span foreground=\"#a6adc8\">({} · {})</span>",
+            "<b><span foreground=\"#89b4fa\">📊 {}</span></b>  <span foreground=\"#585b70\">│</span>  <span foreground=\"#cdd6f4\">24h: {}</span> <span foreground=\"#585b70\">·</span> <span foreground=\"#a6e3a1\" weight=\"bold\">{}</span> <span foreground=\"#585b70\">·</span> <span foreground=\"#a6adc8\">{}</span>",
             pango_escape(hdr_title),
-            pango_escape(&format_usd(state.today.cost_usd)),
-            pango_escape(&format_tokens_m(state.today.tokens)),
+            pango_escape(&h24_tok),
+            pango_escape(&h24_usd),
             pango_escape(rate_lbl),
         ));
     } else {
         lines.push(format!(
-            "{} | {} ({} · {})",
-            hdr_title,
-            format_usd(state.today.cost_usd),
-            format_tokens_m(state.today.tokens),
-            rate_lbl
+            "{} │ 24h: {} · {} · {}",
+            hdr_title, h24_tok, h24_usd, rate_lbl
         ));
     }
 
@@ -230,10 +237,17 @@ fn render_pango_tooltip(
 
     lines.push(sep_line(use_pango));
 
-    // Provider cards
+    // Provider cards: hover tooltip strictly renders active_account() only (never lists secondary accounts)
     let label_width = if lang == "en" { 15 } else { 11 };
     let mut any_card = false;
-    for card in state.cards.iter().filter(|c| !c.hidden && (c.available || c.installed)) {
+    for card in state
+        .cards
+        .iter()
+        .filter(|c| !c.hidden && (c.available || c.installed))
+    {
+        let Some(active) = card.active_account() else {
+            continue;
+        };
         if any_card {
             lines.push(String::new());
         }
@@ -242,10 +256,10 @@ fn render_pango_tooltip(
         if let Some(pool) = &card.pool_label {
             header_extra.push(pool.trim_end_matches(" ⇄").to_string());
         }
-        if let Some(badge) = &card.badge {
+        if let Some(badge) = &active.badge {
             header_extra.push(badge.clone());
         }
-        if let Some(stale) = &card.stale_text {
+        if let Some(stale) = &active.stale_text {
             header_extra.push(stale.clone());
         }
         let suffix = if header_extra.is_empty() {
@@ -271,7 +285,7 @@ fn render_pango_tooltip(
             ));
         }
 
-        for row in [&card.session, &card.weekly].into_iter().flatten() {
+        for row in [&active.session, &active.weekly].into_iter().flatten() {
             let rem_pct = row.remaining_percent();
             let bar = unicode_bar(
                 rem_pct,
@@ -322,31 +336,38 @@ fn render_pango_tooltip(
         lines.push(tr(lang, "status_no_data").to_string());
     }
 
-    // Top projects in selected window
-    let proj_rows = state.projects.for_key(&cfg.project_window);
-    if !proj_rows.is_empty() {
+    // Top models leaderboard in selected rolling window (24h / 7d / 30d)
+    let win = state.windows.for_key(&cfg.usage_window);
+    if !win.top_models.is_empty() {
         lines.push(sep_line(use_pango));
-        let win_tab = match cfg.project_window.as_str() {
-            "yesterday" => tr(lang, "tab_yesterday"),
-            "7d" => tr(lang, "tab_7d"),
-            "30d" => tr(lang, "tab_30d"),
-            "all" => tr(lang, "tab_all"),
-            _ => tr(lang, "tab_1d"),
-        };
+        let win_tab = window_tab_label(lang, &cfg.usage_window);
+        let total_prefix = tr(lang, "tooltip_total_prefix");
+        let win_tok = format_tokens_m(win.totals.total_tokens);
+        let win_usd = format_usd(win.cost_usd);
         if use_pango {
             lines.push(format!(
-                "<span foreground=\"#a6e3a1\" weight=\"bold\">📁 {} ({})</span>",
-                pango_escape(tr(lang, "projects_title")),
-                pango_escape(win_tab)
+                "<span foreground=\"#a6e3a1\" weight=\"bold\">🧠 {} ({} · {} {} / {})</span>",
+                pango_escape(tr(lang, "models_title")),
+                pango_escape(win_tab),
+                pango_escape(total_prefix),
+                pango_escape(&win_tok),
+                pango_escape(&win_usd),
             ));
         } else {
-            lines.push(format!("{} ({})", tr(lang, "projects_title"), win_tab));
+            lines.push(format!(
+                "{} ({} · {} {} / {})",
+                tr(lang, "models_title"),
+                win_tab,
+                total_prefix,
+                win_tok,
+                win_usd,
+            ));
         }
-        for (i, p) in proj_rows.iter().enumerate() {
-            let tok_col = format!("{:>8}", format_tokens_m(p.tokens));
-            let usd_col = format!("{:>9}", format_usd(p.cost_usd));
+        for (i, m) in win.top_models.iter().take(5).enumerate() {
+            let tok_col = format!("{:>8}", format_tokens_m(m.tokens.total_tokens));
+            let usd_col = format!("{:>9}", format_usd(m.cost_usd));
             if use_pango {
-                let name_markup = pango_mono_padded(&p.name, 22);
+                let name_markup = pango_mono_padded(&m.display_name, 22);
                 lines.push(format!(
                     "<tt>  <span foreground=\"#6c7086\">{}.</span> </tt><b>{}</b><tt>  <span foreground=\"#a6adc8\">{}</span>  <span foreground=\"#a6e3a1\">{}</span></tt>",
                     i + 1,
@@ -355,7 +376,7 @@ fn render_pango_tooltip(
                     pango_escape(&usd_col),
                 ));
             } else {
-                let name_col = pad_display_width(&p.name, 22);
+                let name_col = pad_display_width(&m.display_name, 22);
                 lines.push(format!(
                     "  {}. {}  {}  {}",
                     i + 1,
@@ -382,7 +403,8 @@ fn render_pango_tooltip(
 
 fn sep_line(use_pango: bool) -> String {
     if use_pango {
-        "<span foreground=\"#313244\">────────────────────────────────────────────────</span>".to_string()
+        "<span foreground=\"#313244\">────────────────────────────────────────────────</span>"
+            .to_string()
     } else {
         "------------------------------------------------".to_string()
     }
@@ -558,6 +580,7 @@ pub fn run_bar(paths: &DataPaths, watch: bool, interval_secs: u64, use_pango: bo
             let relevant = ev.paths.iter().any(|p| {
                 let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
                 !name.starts_with('.')
+                    && !name.starts_with('_')
                     && name != "entries_cache_v1.json"
                     && name != "burn_samples.json"
                     && name != "notify_state.json"
@@ -573,16 +596,23 @@ pub fn run_bar(paths: &DataPaths, watch: bool, interval_secs: u64, use_pango: bo
     if let Some(w) = watcher.as_mut() {
         let _ = fs::create_dir_all(&paths.config_dir);
         let _ = fs::create_dir_all(&paths.cache_dir);
+        let at_accounts_dir = paths.antigravity_tools_dir.join("accounts");
         for dir in [
             &paths.config_dir,
             &paths.cache_dir,
             &paths.claude_dir,
             &paths.codex_dir,
+            &paths.gemini_dir,
+            &paths.antigravity_tools_dir,
+            &at_accounts_dir,
             &paths.grok_dir,
         ] {
             if dir.is_dir() {
                 let _ = w.watch(dir, RecursiveMode::NonRecursive);
             }
+        }
+        for conv_dir in crate::loaders::agy::collect_agy_conversation_dirs(paths, None) {
+            let _ = w.watch(&conv_dir, RecursiveMode::NonRecursive);
         }
     }
 
@@ -643,13 +673,13 @@ pub fn run_bar(paths: &DataPaths, watch: bool, interval_secs: u64, use_pango: bo
 }
 
 fn emit_once(paths: &DataPaths, use_pango: bool, use_brand_font: bool, mock: bool) {
+    let cfg = AppConfig::load(paths);
     if !mock
         && !paths.cache_dir.join("agy_quota_cache.json").exists()
         && crate::loaders::agy::is_installed(paths)
     {
         let _ = crate::loaders::agy::probe_blocking_into_cache(paths);
     }
-    let cfg = AppConfig::load(paths);
     let state = build_dashboard_state(paths, &cfg, true, mock);
     if !mock {
         let mut notifier = NotifierStore::load(paths);

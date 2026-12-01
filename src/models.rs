@@ -1,3 +1,5 @@
+use std::ops::AddAssign;
+
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
@@ -141,6 +143,10 @@ pub struct ProviderQuotaRaw {
     pub updated_at: Option<DateTime<Utc>>,
     pub data_source: String,
     pub account_id: Option<String>,
+    /// Human-readable display label for the subscription account (e.g. "Personal", "alice@…")
+    pub account_label: Option<String>,
+    /// Whether this account is the currently active default-directory account
+    pub is_active: bool,
     /// Extra metadata: Codex credits text, Grok subscription tier, AGY active pool, etc.
     pub badge: Option<String>,
     /// Antigravity available pools: e.g. ["gemini", "claude-gpt", "argon"]
@@ -175,24 +181,22 @@ impl QuotaRowView {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ProviderCardView {
-    pub provider: ProviderId,
+pub struct AccountQuotaView {
+    /// Stable internal identifier (used for BurnRateStore & NotifierStore isolation)
+    pub account_id: String,
+    /// Display label (configured profile label, masked email prefix, or default)
+    pub label: String,
+    /// Whether this account is the currently active default-directory account
+    pub is_active: bool,
     pub available: bool,
-    pub hidden: bool,
-    pub installed: bool,
     pub session: Option<QuotaRowView>,
     pub weekly: Option<QuotaRowView>,
-    pub stale_text: Option<String>,
     pub badge: Option<String>,
-    pub active_pool: Option<String>,
-    pub pool_label: Option<String>,
-    pub available_pools: Vec<String>,
-    pub needs_hook_setup: bool,
-    pub service_abnormal: bool,
+    pub stale_text: Option<String>,
 }
 
-impl ProviderCardView {
-    /// Primary percentage used for Waybar summary (Session preferred; falls back to Weekly).
+impl AccountQuotaView {
+    /// Primary percentage used for summary (Session preferred; falls back to Weekly).
     pub fn primary_row(&self) -> Option<&QuotaRowView> {
         if let Some(s) = &self.session
             && s.available
@@ -222,6 +226,53 @@ impl ProviderCardView {
             }
         }
         max_reset.map(|r| format_compact_countdown((r - now_ts) as f64))
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProviderCardView {
+    pub provider: ProviderId,
+    pub available: bool,
+    pub hidden: bool,
+    pub installed: bool,
+    /// 1..N monitored subscription accounts for this provider
+    pub accounts: Vec<AccountQuotaView>,
+    pub active_pool: Option<String>,
+    pub pool_label: Option<String>,
+    pub available_pools: Vec<String>,
+    pub needs_hook_setup: bool,
+    pub service_abnormal: bool,
+}
+
+impl ProviderCardView {
+    /// Returns the currently active account (prefers `is_active && available`, then `is_active`,
+    /// then first `available`, then first).
+    pub fn active_account(&self) -> Option<&AccountQuotaView> {
+        self.accounts
+            .iter()
+            .find(|a| a.is_active && a.available)
+            .or_else(|| self.accounts.iter().find(|a| a.is_active))
+            .or_else(|| self.accounts.iter().find(|a| a.available))
+            .or_else(|| self.accounts.first())
+    }
+
+    /// Finds an account by `account_id`, falling back to `active_account()`.
+    pub fn account_by_id(&self, id: &str) -> Option<&AccountQuotaView> {
+        self.accounts
+            .iter()
+            .find(|a| a.account_id == id)
+            .or_else(|| self.active_account())
+    }
+
+    /// Primary percentage used for Waybar summary (always reads the active account only).
+    pub fn primary_row(&self) -> Option<&QuotaRowView> {
+        self.active_account().and_then(AccountQuotaView::primary_row)
+    }
+
+    /// Recovery countdown string for the active account if any active window is exhausted.
+    pub fn exhausted_countdown(&self, now_ts: i64) -> Option<String> {
+        self.active_account()
+            .and_then(|a| a.exhausted_countdown(now_ts))
     }
 }
 
@@ -260,38 +311,142 @@ impl UsageEntry {
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct PeriodSummary {
-    pub tokens: u64,
-    pub cost_usd: f64,
-    pub by_provider: Vec<(ProviderId, u64, f64)>,
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TokenBreakdown {
+    /// Non-cached input tokens (excluding cache reads and cache writes)
+    pub input_tokens: u64,
+    /// Cache-hit read input tokens
+    pub cached_input_tokens: u64,
+    /// Cache creation / write input tokens (Claude / Muse prompt cache writes)
+    pub cache_write_tokens: u64,
+    /// Total output tokens (regular output + thinking/reasoning tokens)
+    pub output_tokens: u64,
+    /// Subset of `output_tokens` attributed to thinking/reasoning tokens
+    pub thinking_tokens: u64,
+    /// Total processed tokens = input_tokens + cached_input_tokens + cache_write_tokens + output_tokens
+    pub total_tokens: u64,
+}
+
+impl TokenBreakdown {
+    pub fn from_parts(
+        input_tokens: u64,
+        cached_input_tokens: u64,
+        cache_write_tokens: u64,
+        regular_output_tokens: u64,
+        thinking_tokens: u64,
+    ) -> Self {
+        let output_tokens = regular_output_tokens.saturating_add(thinking_tokens);
+        let total_tokens = input_tokens
+            .saturating_add(cached_input_tokens)
+            .saturating_add(cache_write_tokens)
+            .saturating_add(output_tokens);
+        Self {
+            input_tokens,
+            cached_input_tokens,
+            cache_write_tokens,
+            output_tokens,
+            thinking_tokens,
+            total_tokens,
+        }
+    }
+
+    pub fn from_entry(entry: &UsageEntry) -> Self {
+        Self::from_parts(
+            entry.input_tokens,
+            entry.cache_read_tokens,
+            entry.cache_creation_tokens,
+            entry.output_tokens,
+            entry.thinking_tokens,
+        )
+    }
+}
+
+impl AddAssign for TokenBreakdown {
+    fn add_assign(&mut self, rhs: Self) {
+        self.input_tokens = self.input_tokens.saturating_add(rhs.input_tokens);
+        self.cached_input_tokens = self
+            .cached_input_tokens
+            .saturating_add(rhs.cached_input_tokens);
+        self.cache_write_tokens = self
+            .cache_write_tokens
+            .saturating_add(rhs.cache_write_tokens);
+        self.output_tokens = self.output_tokens.saturating_add(rhs.output_tokens);
+        self.thinking_tokens = self.thinking_tokens.saturating_add(rhs.thinking_tokens);
+        self.total_tokens = self.total_tokens.saturating_add(rhs.total_tokens);
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum UsageWindow {
+    #[serde(rename = "24h", alias = "1d", alias = "today", alias = "yesterday")]
+    Hours24,
+    #[serde(rename = "7d")]
+    Days7,
+    #[serde(rename = "30d", alias = "all")]
+    Days30,
+}
+
+impl UsageWindow {
+    pub fn key(self) -> &'static str {
+        match self {
+            UsageWindow::Hours24 => "24h",
+            UsageWindow::Days7 => "7d",
+            UsageWindow::Days30 => "30d",
+        }
+    }
+
+    pub fn from_str_migrated(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "7d" => UsageWindow::Days7,
+            "30d" | "all" => UsageWindow::Days30,
+            _ => UsageWindow::Hours24,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ProjectRankRow {
-    pub name: String,
-    pub tokens: u64,
+pub struct ModelRankRow {
+    /// Canonical model key, e.g. "claude-opus-4-6"
+    pub model_key: String,
+    /// Human-readable display name, e.g. "Claude Opus 4.6"
+    pub display_name: String,
+    /// Primary source provider (for brand color)
+    pub provider: ProviderId,
+    /// Token breakdown & total processed tokens
+    pub tokens: TokenBreakdown,
+    /// Equivalent API USD cost
     pub cost_usd: f64,
-    pub share_percent: f64,
+    /// Progress bar share relative to the #1 model in this window (4.0..=100.0)
+    pub bar_share_percent: f64,
+    /// Share of total processed tokens in this window (0.0..=100.0)
+    pub total_share_percent: f64,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct ProjectWindows {
-    pub today: Vec<ProjectRankRow>,
-    pub yesterday: Vec<ProjectRankRow>,
-    pub seven_days: Vec<ProjectRankRow>,
-    pub thirty_days: Vec<ProjectRankRow>,
-    pub all_time: Vec<ProjectRankRow>,
+pub struct WindowUsageSummary {
+    /// Aggregated token breakdown across all models in this rolling window
+    pub totals: TokenBreakdown,
+    /// Total equivalent USD cost in this window
+    pub cost_usd: f64,
+    /// Per-provider totals: (ProviderId, total_tokens, cost_usd)
+    pub by_provider: Vec<(ProviderId, u64, f64)>,
+    /// Top models sorted by `tokens.total_tokens` descending
+    pub top_models: Vec<ModelRankRow>,
 }
 
-impl ProjectWindows {
-    pub fn for_key(&self, key: &str) -> &[ProjectRankRow] {
-        match key {
-            "yesterday" => &self.yesterday,
-            "7d" => &self.seven_days,
-            "30d" => &self.thirty_days,
-            "all" => &self.all_time,
-            _ => &self.today,
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UsageWindows {
+    pub hours_24: WindowUsageSummary,
+    pub days_7: WindowUsageSummary,
+    pub days_30: WindowUsageSummary,
+}
+
+impl UsageWindows {
+    pub fn for_key(&self, key: &str) -> &WindowUsageSummary {
+        match UsageWindow::from_str_migrated(key) {
+            UsageWindow::Hours24 => &self.hours_24,
+            UsageWindow::Days7 => &self.days_7,
+            UsageWindow::Days30 => &self.days_30,
         }
     }
 }
@@ -329,9 +484,7 @@ pub struct DashboardState {
     pub generated_at: DateTime<Utc>,
     pub language: String,
     pub cards: Vec<ProviderCardView>,
-    pub today: PeriodSummary,
-    pub yesterday: PeriodSummary,
-    pub projects: ProjectWindows,
+    pub windows: UsageWindows,
     pub activity_level: ActivityLevel,
     pub rate_tokens_per_min: f64,
     pub service_alerts: Vec<ServiceHealth>,

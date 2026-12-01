@@ -8,7 +8,9 @@ use std::process::{Command, Stdio};
 use chrono::Utc;
 use serde_json::{Value, json};
 
-use crate::config::{DataPaths, atomic_write, detect_system_lang, notify_running_bar};
+use crate::config::{
+    DataPaths, atomic_write, detect_system_lang, mask_email_label, notify_running_bar,
+};
 use crate::loaders::agy::{CachedAgyPool, CachedAgyQuota};
 use crate::models::{format_whole_percent, format_whole_remaining, remaining_percent_from_used};
 
@@ -20,7 +22,10 @@ pub fn current_binary_path() -> PathBuf {
 }
 
 pub fn claude_hook_command(bin: &Path) -> String {
-    format!("'{}' hook claude", bin.to_string_lossy().replace('\'', "'\\''"))
+    format!(
+        "'{}' hook claude",
+        bin.to_string_lossy().replace('\'', "'\\''")
+    )
 }
 
 pub fn agy_hook_command(bin: &Path) -> String {
@@ -55,7 +60,8 @@ pub fn setup_hooks(paths: &DataPaths, bin: &Path) -> Result<Vec<String>, String>
         let settings_path = paths.claude_dir.join("settings.json");
         let mut root: serde_json::Map<String, Value> = if settings_path.is_file() {
             let raw = fs::read_to_string(&settings_path).map_err(|e| e.to_string())?;
-            serde_json::from_str(&raw).map_err(|e| format!("Invalid ~/.claude/settings.json: {}", e))?
+            serde_json::from_str(&raw)
+                .map_err(|e| format!("Invalid ~/.claude/settings.json: {}", e))?
         } else {
             serde_json::Map::new()
         };
@@ -91,9 +97,13 @@ pub fn setup_hooks(paths: &DataPaths, bin: &Path) -> Result<Vec<String>, String>
             }),
         );
 
-        let serialized = serde_json::to_vec_pretty(&Value::Object(root)).map_err(|e| e.to_string())?;
+        let serialized =
+            serde_json::to_vec_pretty(&Value::Object(root)).map_err(|e| e.to_string())?;
         atomic_write(&settings_path, &serialized).map_err(|e| e.to_string())?;
-        actions.push(format!("Claude Code statusLine -> {}", settings_path.display()));
+        actions.push(format!(
+            "Claude Code statusLine -> {}",
+            settings_path.display()
+        ));
     }
 
     // 2. Antigravity CLI ~/.gemini/antigravity-cli/settings.json (only if directory already exists)
@@ -178,7 +188,8 @@ pub fn unsetup_hooks(paths: &DataPaths) -> Result<Vec<String>, String> {
             root.remove("statusLine");
         }
 
-        let serialized = serde_json::to_vec_pretty(&Value::Object(root)).map_err(|e| e.to_string())?;
+        let serialized =
+            serde_json::to_vec_pretty(&Value::Object(root)).map_err(|e| e.to_string())?;
         atomic_write(&settings_path, &serialized).map_err(|e| e.to_string())?;
         actions.push(format!("Restored {}", settings_path.display()));
     }
@@ -223,17 +234,29 @@ pub fn run_claude_hook(paths: &DataPaths) {
         return;
     };
 
+    let mut account_uuid: Option<String> = None;
+    let mut account_label: Option<String> = None;
     if let Some(obj) = val.as_object_mut() {
         obj.insert("_received_at".to_string(), json!(Utc::now().to_rfc3339()));
         if let Ok(cj_raw) = fs::read_to_string(&paths.claude_json)
             && let Ok(cj_val) = serde_json::from_str::<Value>(&cj_raw)
-            && let Some(acc) = cj_val
-                .get("oauthAccount")
-                .and_then(|o| o.get("accountUuid"))
+            && let Some(oauth) = cj_val.get("oauthAccount")
+        {
+            if let Some(acc) = oauth
+                .get("accountUuid")
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
-        {
-            obj.insert("_rate_limits_account_uuid".to_string(), json!(acc));
+            {
+                obj.insert("_rate_limits_account_uuid".to_string(), json!(acc));
+                account_uuid = Some(acc.to_string());
+            }
+            if let Some(email) = oauth
+                .get("emailAddress")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                account_label = Some(mask_email_label(email));
+            }
         }
     }
 
@@ -256,6 +279,20 @@ pub fn run_claude_hook(paths: &DataPaths) {
             libc::flock(lock_file.as_raw_fd(), libc::LOCK_UN);
         }
     }
+
+    // Also persist per-account snapshot in ~/.cache/waybar-usage/accounts/claude/<uuid>.json
+    if let Some(ref uuid) = account_uuid {
+        let label = account_label.unwrap_or_else(|| "Default".to_string());
+        if let Some(snap) = crate::loaders::claude::parse_hook_payload_snapshot(
+            &val,
+            uuid,
+            &label,
+            Utc::now().timestamp(),
+        ) {
+            crate::loaders::claude::save_account_snapshot(paths, &snap);
+        }
+    }
+
     notify_running_bar(paths);
 
     // If user had a previous custom statusLine command backed up, forward stdin to it
@@ -427,11 +464,18 @@ pub fn run_agy_hook(paths: &DataPaths) {
             let cached = CachedAgyQuota {
                 fetched_at: Utc::now().to_rfc3339(),
                 pools,
+                tier: None,
+                status_note: None,
             };
             if let Ok(bytes) = serde_json::to_vec_pretty(&cached) {
                 let _ = atomic_write(&paths.cache_dir.join("agy_hook_status.json"), &bytes);
-                notify_running_bar(paths);
             }
+            if let Some((acct_id, acct_label)) =
+                crate::loaders::agy::read_google_account_identity(&paths.gemini_dir)
+            {
+                crate::loaders::agy::save_account_snapshot(paths, &acct_id, &acct_label, &cached);
+            }
+            notify_running_bar(paths);
         }
     }
 
