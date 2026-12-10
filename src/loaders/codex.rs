@@ -24,6 +24,17 @@ const PROBE_COOLDOWN_SECS: u64 = 300;
 const PASSIVE_RETENTION_SECS: i64 = 14 * 86_400;
 
 static WHAM_PROBE_COOLDOWN: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
+static JSONL_QUOTA_CACHE: OnceLock<Mutex<HashMap<PathBuf, QuotaLogCache>>> = OnceLock::new();
+
+type FileSignature = (u64, u32, u64);
+type QuotaLogCache = HashMap<PathBuf, (FileSignature, Option<JsonlQuotaSample>)>;
+
+struct JsonlQuotaSample {
+    limits: serde_json::Map<String, Value>,
+    updated_at: DateTime<Utc>,
+    session_id: String,
+    model: String,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CachedCodexAccountSnapshot {
@@ -851,35 +862,58 @@ fn load_recent_jsonl_rate_limits_in_dir(
     thread_meta: &HashMap<String, ThreadMeta>,
     now_ts: i64,
 ) -> Option<ParsedCodexLimits> {
-    let mut files = collect_codex_jsonl_files_in_dir(codex_dir);
-    files.sort_by(|a, b| {
-        let ma = fs::metadata(a).and_then(|m| m.modified()).ok();
-        let mb = fs::metadata(b).and_then(|m| m.modified()).ok();
-        mb.cmp(&ma)
-    });
+    let mut files: Vec<_> = collect_codex_jsonl_files_in_dir(codex_dir)
+        .into_iter()
+        .filter_map(|path| Some((super::file_stat_sig(&path)?, path)))
+        .collect();
+    files.sort_by_key(|&((secs, nanos, _), _)| std::cmp::Reverse((secs, nanos)));
     files.truncate(RECENT_JSONL_LIMIT);
 
+    let mut caches = JSONL_QUOTA_CACHE
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let cache = caches.entry(codex_dir.to_path_buf()).or_default();
+    let mut previous = std::mem::take(cache);
+
     let mut best: Option<ParsedCodexLimits> = None;
-    for path in files {
-        let Some(candidate) = extract_jsonl_rate_limits(&path, thread_meta, now_ts) else {
-            continue;
-        };
-        if best
-            .as_ref()
-            .is_none_or(|prev| candidate.updated_at > prev.updated_at)
+    for (signature, path) in files {
+        let sample = if let Some((cached_sig, sample)) = previous.remove(&path)
+            && cached_sig == signature
         {
-            best = Some(candidate);
+            sample
+        } else {
+            let Ok(sample) = read_jsonl_quota_sample(&path) else {
+                continue;
+            };
+            sample
+        };
+        // Cache only the raw sample: model metadata and quota expiry can change
+        // independently of the JSONL file.
+        if let Some(sample) = &sample {
+            let model = thread_meta
+                .get(&sample.session_id)
+                .map_or(&sample.model, |m| &m.model);
+            if let Some(candidate) = build_codex_limits_from_rl_map(
+                &sample.limits,
+                sample.updated_at,
+                Some(model.clone()),
+                now_ts,
+                true,
+            ) && best
+                .as_ref()
+                .is_none_or(|prev| candidate.updated_at > prev.updated_at)
+            {
+                best = Some(candidate);
+            }
         }
+        cache.insert(path, (signature, sample));
     }
     best
 }
 
-fn extract_jsonl_rate_limits(
-    path: &Path,
-    thread_meta: &HashMap<String, ThreadMeta>,
-    now_ts: i64,
-) -> Option<ParsedCodexLimits> {
-    let file = fs::File::open(path).ok()?;
+fn read_jsonl_quota_sample(path: &Path) -> std::io::Result<Option<JsonlQuotaSample>> {
+    let file = fs::File::open(path)?;
     let reader = BufReader::new(file);
     let mut session_id = String::new();
     let mut model = String::from("unknown");
@@ -950,12 +984,14 @@ fn extract_jsonl_rate_limits(
         }
     }
 
-    let (rl, updated_at) = last_general.or(last_any)?;
-    let resolved_model = thread_meta
-        .get(&session_id)
-        .map(|m| m.model.clone())
-        .unwrap_or(model);
-    build_codex_limits_from_rl_map(&rl, updated_at, Some(resolved_model), now_ts, true)
+    Ok(last_general
+        .or(last_any)
+        .map(|(limits, updated_at)| JsonlQuotaSample {
+            limits,
+            updated_at,
+            session_id,
+            model,
+        }))
 }
 
 fn build_codex_limits_from_rl_map(

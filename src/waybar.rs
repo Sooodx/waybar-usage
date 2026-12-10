@@ -554,6 +554,27 @@ pub fn pango_escape(s: &str) -> String {
     out
 }
 
+fn is_bar_refresh_path(path: &std::path::Path, codex_dir: &std::path::Path) -> bool {
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    // SQLite readers can emit modify/close-write events on WAL/SHM files.
+    // Let the regular poll pick up changes in these files.
+    if path.parent() == Some(codex_dir)
+        && matches!(
+            name,
+            "state_5.sqlite-wal" | "state_5.sqlite-shm" | "logs_2.sqlite-wal" | "logs_2.sqlite-shm"
+        )
+    {
+        return false;
+    }
+    // Ignore our own bookkeeping writes to avoid refresh loops.
+    !name.starts_with('.')
+        && !name.starts_with('_')
+        && !matches!(
+            name,
+            "entries_cache_v1.json" | "burn_samples.json" | "notify_state.json" | "bar.pid"
+        )
+}
+
 pub fn run_bar(paths: &DataPaths, watch: bool, interval_secs: u64, use_pango: bool, mock: bool) {
     if use_pango && !mock {
         let _ = ensure_icon_font_installed(paths);
@@ -574,21 +595,12 @@ pub fn run_bar(paths: &DataPaths, watch: bool, interval_secs: u64, use_pango: bo
     }
 
     let (tx, rx) = mpsc::channel();
+    let codex_dir = paths.codex_dir.clone();
     let mut watcher = notify::recommended_watcher(move |res: Result<notify::Event, _>| {
-        if let Ok(ev) = res {
-            // Ignore our own cache lock/entries writes to prevent feedback loops, except trigger/agy/muse caches
-            let relevant = ev.paths.iter().any(|p| {
-                let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
-                !name.starts_with('.')
-                    && !name.starts_with('_')
-                    && name != "entries_cache_v1.json"
-                    && name != "burn_samples.json"
-                    && name != "notify_state.json"
-                    && name != "bar.pid"
-            });
-            if relevant {
-                let _ = tx.send(());
-            }
+        if let Ok(ev) = res
+            && ev.paths.iter().any(|p| is_bar_refresh_path(p, &codex_dir))
+        {
+            let _ = tx.send(());
         }
     })
     .ok();
@@ -628,7 +640,8 @@ pub fn run_bar(paths: &DataPaths, watch: bool, interval_secs: u64, use_pango: bo
             let events = notifier.evaluate(&state, &cfg);
             if !events.is_empty() {
                 notifier.save(paths);
-                dispatch_desktop_notifications(&state.language, &events);
+                let lang = state.language.clone();
+                std::thread::spawn(move || dispatch_desktop_notifications(&lang, &events));
             }
         }
 
@@ -661,12 +674,19 @@ pub fn run_bar(paths: &DataPaths, watch: bool, interval_secs: u64, use_pango: bo
             if SIGUSR1_RECEIVED.swap(false, Ordering::Relaxed) {
                 break;
             }
-            let slice = (deadline - Instant::now()).min(Duration::from_millis(500));
-            if rx.recv_timeout(slice).is_ok() {
-                // Coalesce burst file writes (150ms debounce)
-                std::thread::sleep(Duration::from_millis(150));
-                while rx.try_recv().is_ok() {}
-                break;
+            let slice = deadline
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_millis(500));
+            match rx.recv_timeout(slice) {
+                Ok(()) => {
+                    // Coalesce burst file writes (150ms debounce)
+                    std::thread::sleep(Duration::from_millis(150));
+                    while rx.try_recv().is_ok() {}
+                    break;
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                // Fall back to polling if the file watcher is unavailable.
+                Err(mpsc::RecvTimeoutError::Disconnected) => std::thread::sleep(slice),
             }
         }
     }

@@ -243,6 +243,6 @@ pub fn dispatch_desktop_notifications(lang: &str, events: &[NotificationEvent]) 
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .spawn();
+            .status();
     }
 }
